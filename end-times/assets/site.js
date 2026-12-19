@@ -17,7 +17,7 @@ function header() {
   const h = document.createElement("header"); h.className = "site";
   const b = document.createElement("a"); b.className = "brand"; b.href = "index.html";
   const img = document.createElement("img");
-  img.src = "assets/favicon.svg"; img.alt = ""; img.width = 28; img.height = 28;
+  img.src = "../shelf/favicon.svg"; img.alt = ""; img.width = 28; img.height = 28;
   const brandName = document.createElement("span");
   brandName.textContent = "End Times";
   b.append(img, brandName);
