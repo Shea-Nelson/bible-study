@@ -8,6 +8,7 @@
  *   node tools/check.js
  *
  * Exits 0 when JSON parses, referenced files exist, HTML links resolve,
+ * same-page and local #fragment targets exist, bible/assets files are referenced,
  * and published Matthew / Romans / Hebrews episodes match their hubs.
  */
 
@@ -48,9 +49,14 @@ const stats = {
   jsonFiles: 0,
   htmlPages: 0,
   htmlRefs: 0,
+  htmlFragments: 0,
   jsonRefs: 0,
+  bibleAssets: 0,
   episodes: { Matthew: 0, Romans: 0, Hebrews: 0 },
 };
+
+const pageIdCache = new Map();
+const TEXT_EXT = /\.(?:html|css|js|mjs|json|md|txt|webmanifest|svg)$/i;
 
 function rel(abs) {
   return path.relative(ROOT, abs).split(path.sep).join("/") || ".";
@@ -179,12 +185,129 @@ function toRepoPath(ref, baseDir) {
   return { abs: path.resolve(baseDir, pathPart), hash, original: trimmed };
 }
 
+function decodeFragment(hash) {
+  const raw = String(hash || "").replace(/^#/, "").trim();
+  if (!raw) return "";
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function collectHtmlIds(html) {
+  const ids = new Set();
+  const idRe = /\sid\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+  let match;
+  while ((match = idRe.exec(html))) {
+    const id = decodeEntities(match[1] ?? match[2] ?? match[3] ?? "").trim();
+    if (id) ids.add(id);
+  }
+  const nameRe = /<a\b[^>]*\sname\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+  while ((match = nameRe.exec(html))) {
+    const name = decodeEntities(match[1] ?? match[2] ?? match[3] ?? "").trim();
+    if (name) ids.add(name);
+  }
+  return ids;
+}
+
+function addLiteralJsIds(js, ids) {
+  const patterns = [
+    /\.id\s*=\s*["']([^"']+)["']/g,
+    /\bid\s*:\s*["']([^"']+)["']/g,
+    /setAttribute\(\s*["']id["']\s*,\s*["']([^"']+)["']\s*\)/g,
+  ];
+  for (const re of patterns) {
+    let match;
+    while ((match = re.exec(js))) {
+      if (match[1]) ids.add(match[1]);
+    }
+  }
+}
+
+function addStudyJsonIds(html, ids) {
+  const study = /data-study\s*=\s*["']([^"']+)["']/.exec(html);
+  if (!study) return;
+  const jsonAbs = path.join(ROOT, "bible", "data", study[1] + ".json");
+  if (!fileExists(jsonAbs)) return;
+  let data;
+  try {
+    data = JSON.parse(fs.readFileSync(jsonAbs, "utf8"));
+  } catch {
+    return;
+  }
+  const addSid = (sid) => {
+    if (!sid) return;
+    ids.add(String(sid));
+    ids.add(String(sid) + "-h");
+  };
+  if (Array.isArray(data.nav)) {
+    for (const item of data.nav) {
+      if (Array.isArray(item)) addSid(item[0]);
+    }
+  }
+  if (data.sections && typeof data.sections === "object") {
+    for (const sid of Object.keys(data.sections)) addSid(sid);
+  }
+  if (data.factbook && data.factbook.length) addSid("factbook");
+  ids.add("map-title");
+}
+
+function pageIds(htmlAbs) {
+  if (pageIdCache.has(htmlAbs)) return pageIdCache.get(htmlAbs);
+  let html = "";
+  try {
+    html = fs.readFileSync(htmlAbs, "utf8");
+  } catch {
+    const empty = new Set();
+    pageIdCache.set(htmlAbs, empty);
+    return empty;
+  }
+  const ids = collectHtmlIds(html);
+  addStudyJsonIds(html, ids);
+  const srcRe = /<script\b[^>]*\ssrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+  let match;
+  const baseDir = path.dirname(htmlAbs);
+  while ((match = srcRe.exec(html))) {
+    const src = (match[1] ?? match[2] ?? match[3] ?? "").trim();
+    if (!src || isExternal(src) || src.startsWith("#")) continue;
+    const mapped = toRepoPath(src, baseDir);
+    if (!mapped.abs || !fileExists(mapped.abs) || !/\.m?js$/i.test(mapped.abs)) continue;
+    try {
+      addLiteralJsIds(fs.readFileSync(mapped.abs, "utf8"), ids);
+    } catch {
+      /* ignore unreadable script; missing files are reported by the link check */
+    }
+  }
+  pageIdCache.set(htmlAbs, ids);
+  return ids;
+}
+
+function checkFragment(sourceFile, hash, targetAbs) {
+  const id = decodeFragment(hash);
+  if (!id) return;
+  if (!String(targetAbs).endsWith(".html")) return;
+  stats.htmlFragments += 1;
+  if (!pageIds(targetAbs).has(id)) {
+    addError(sourceFile, "link #" + id + " -> missing id on " + rel(targetAbs));
+  }
+}
+
 function checkRef(sourceFile, ref, baseDir, kind) {
   const mapped = toRepoPath(ref, baseDir);
-  if (mapped.skip || mapped.hashOnly) return;
+  if (mapped.skip) return;
+  if (mapped.hashOnly) {
+    const sourceAbs = path.join(ROOT, sourceFile);
+    if (sourceAbs.endsWith(".html")) checkFragment(sourceFile, mapped.hash, sourceAbs);
+    return;
+  }
   const found = resolveOnDisk(mapped.abs);
   if (!found.ok) {
     addError(sourceFile, (kind ? kind + " " : "") + mapped.original + " -> " + found.reason + " (" + rel(mapped.abs) + ")");
+    return;
+  }
+  if (mapped.hash && String(found.abs).endsWith(".html")) {
+    checkFragment(sourceFile, mapped.hash, found.abs);
   }
 }
 
@@ -404,7 +527,7 @@ function checkSeries() {
       );
     }
     const href = entry.href == null ? "" : String(entry.href);
-    const expectedHref = spec.prefix === "matthew" ? "" : spec.prefix + "/";
+    const expectedHref = spec.prefix === "matthew" ? "./" : spec.prefix + "/";
     if (href !== expectedHref) {
       addError(
         "bible/data/series.json",
@@ -591,6 +714,37 @@ function checkEpisodes() {
   stats.publishedTotal = publishedTotal;
 }
 
+function checkUnusedBibleAssets(files) {
+  const assetsDir = path.join(ROOT, "bible", "assets");
+  let names;
+  try {
+    names = fs.readdirSync(assetsDir).filter((name) => fileExists(path.join(assetsDir, name)));
+  } catch (err) {
+    addError("bible/assets", "cannot read directory: " + err.message);
+    return;
+  }
+  stats.bibleAssets = names.length;
+  const referenced = new Set();
+  for (const abs of files) {
+    if (!TEXT_EXT.test(abs) && !abs.endsWith(".webmanifest")) continue;
+    if (path.dirname(abs) === assetsDir) continue;
+    let text;
+    try {
+      text = fs.readFileSync(abs, "utf8");
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      if (!referenced.has(name) && text.includes(name)) referenced.add(name);
+    }
+  }
+  for (const name of names) {
+    if (!referenced.has(name)) {
+      addError("bible/assets/" + name, "unreferenced file in bible/assets/");
+    }
+  }
+}
+
 function main() {
   const files = walk(ROOT, []);
   const jsonFiles = files.filter((abs) => abs.endsWith(".json") || abs.endsWith(".webmanifest"));
@@ -603,6 +757,7 @@ function main() {
 
   checkSeries();
   checkEpisodes();
+  checkUnusedBibleAssets(files);
 
   if (errors.length) {
     const byFile = new Map();
@@ -623,6 +778,8 @@ function main() {
   console.log("Site integrity check passed.");
   console.log("JSON files: " + stats.jsonFiles + " parsed");
   console.log("HTML pages: " + stats.htmlPages + " crawled");
+  console.log("HTML fragments: " + stats.htmlFragments + " checked");
+  console.log("Bible assets: " + stats.bibleAssets + " referenced");
   console.log("Published episodes: " + stats.publishedTotal + " (" + episodeBits + ")");
   console.log("Errors: 0");
 }
